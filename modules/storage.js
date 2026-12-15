@@ -9,7 +9,7 @@ class StorageManager {
       {
         title: this.t("test.persistence.title"),
         description: this.t("test.persistence.description"),
-        action: () => this.demonstratePersistence()
+        action: () => this.safely(() => this.demonstratePersistence())
       },
       {
         title: this.t("test.origin.title"),
@@ -152,20 +152,30 @@ class StorageManager {
     };
   }
 
-  // Storageが使える状態かを、実際に読み書きして確かめる。
-  // プライベートウィンドウや「サイトデータをブロック」の設定では、
-  // localStorage へ触れるだけで SecurityError になることがある。
+  // Storage の取得自体が拒否されても、もう一方の一覧と操作は残す。
+  readableStorage(type) {
+    try {
+      const storage = type === "local" ? localStorage : sessionStorage;
+      void storage.length;
+      return storage;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  // 試し書き用の名前を利用者がすでに使っている場合は避ける。
+  unusedKey(storage, prefix) {
+    let key = prefix;
+    for (let i = 1; storage.getItem(key) !== null; i++) key = prefix + i;
+    return key;
+  }
+
   probeStorage() {
     const probe = (storage) => {
-      const result = { readable: false, writable: false };
+      const result = { readable: !!storage, writable: false };
+      if (!storage) return result;
       try {
-        void storage.length;
-        result.readable = true;
-      } catch (e) {
-        return result;
-      }
-      const key = "__playground_probe__";
-      try {
+        const key = this.unusedKey(storage, "__playground_probe__");
         storage.setItem(key, "1");
         storage.removeItem(key);
         result.writable = true;
@@ -176,8 +186,8 @@ class StorageManager {
     };
 
     this.storageState = {
-      local: probe(localStorage),
-      session: probe(sessionStorage)
+      local: probe(this.readableStorage("local")),
+      session: probe(this.readableStorage("session"))
     };
     return this.storageState;
   }
@@ -241,7 +251,8 @@ class StorageManager {
     this.setupRealtimeUpdates();
     this.setupDelegatedActions();
 
-    if (!this.storageState.local.writable) {
+    if (!this.storageState.local.readable) this.storageType.value = "session";
+    if (Object.values(this.storageState).some(state => state.readable && !state.writable)) {
       // 読めるが書けない場合も、保存を押す前に伝える
       this.displayNotification(this.t("storageError.readOnly"));
     }
@@ -276,13 +287,13 @@ class StorageManager {
           }
           break;
         case "export-data":
-          this.exportData(storageType);
+          this.safely(() => this.exportData(storageType));
           break;
         case "close-export":
           this.closeExportModal();
           break;
         case "download-export":
-          this.downloadExport(storageType);
+          this.safely(() => this.downloadExport(storageType));
           break;
         case "close-quota":
           this.closeQuotaResultDialog();
@@ -566,7 +577,7 @@ class StorageManager {
       if (e.target.classList.contains("preset-btn")) {
         const presetKey = e.target.dataset.preset;
         const storageType = e.target.dataset.storage;
-        this.loadPreset(presetKey, storageType);
+        this.safely(() => this.loadPreset(presetKey, storageType));
       }
     });
   }
@@ -627,13 +638,13 @@ class StorageManager {
 
   startPolling() {
     // 現在の状態を保存
-    this.lastLocalState = this.getStorageState(localStorage);
-    this.lastSessionState = this.getStorageState(sessionStorage);
+    this.lastLocalState = this.getStorageState("local");
+    this.lastSessionState = this.getStorageState("session");
     
     // 500msごとに変更をチェック
     this.pollingInterval = setInterval(() => {
-      const currentLocalState = this.getStorageState(localStorage);
-      const currentSessionState = this.getStorageState(sessionStorage);
+      const currentLocalState = this.getStorageState("local");
+      const currentSessionState = this.getStorageState("session");
       
       if (currentLocalState !== this.lastLocalState || currentSessionState !== this.lastSessionState) {
         this.refreshDisplay();
@@ -643,8 +654,10 @@ class StorageManager {
     }, 500);
   }
 
-  getStorageState(storage) {
-    const state = {};
+  getStorageState(type) {
+    const storage = this.readableStorage(type);
+    if (!storage) return "";
+    const state = Object.create(null);
     // 監視の最中にStorageが使えなくなっても、ポーリングごと止めない
     try {
       for (let i = 0; i < storage.length; i++) {
@@ -674,7 +687,7 @@ class StorageManager {
 
       Storage.prototype[method] = function (...args) {
         const result = original.apply(this, args);
-        if (this === localStorage || this === sessionStorage) {
+        if (this === manager.readableStorage("local") || this === manager.readableStorage("session")) {
           manager.refreshDisplay();
           manager.showUpdateNotification({
             key: method === "clear" ? null : args[0],
@@ -692,7 +705,7 @@ class StorageManager {
 
   showUpdateNotification(event) {
     // 更新通知を表示
-    const storageType = event.storageArea === localStorage ? 'localStorage' : 'sessionStorage';
+    const storageType = event.storageArea === this.readableStorage("local") ? 'localStorage' : 'sessionStorage';
     const message = event.key 
       ? this.t("notify.updated", { storage: storageType, key: event.key })
       : this.t("notify.cleared", { storage: storageType });
@@ -765,11 +778,12 @@ class StorageManager {
   }
 
   refreshDisplay() {
-    // Storageが読めない状態でも、画面の描画ごと落とさない
-    this.safely(() => {
-      this.updateList(this.localList, localStorage);
-      this.updateList(this.sessionList, sessionStorage);
-    });
+    for (const [type, list] of [["local", this.localList], ["session", this.sessionList]]) {
+      const storage = this.readableStorage(type);
+      if (storage) this.safely(() => this.updateList(list, storage));
+      else list.replaceChildren(this.createElement("li", { text: this.t("storageError.blocked") }));
+    }
+    if (document.getElementById("storageSearch")) this.filterStorageDisplay();
     
     // 容量統計も更新
     if (document.querySelector('.capacity-stats-container')) {
@@ -788,8 +802,7 @@ class StorageManager {
       return;
     }
 
-    const storageType = storage === localStorage ? 'local' : 'session';
-
+    const storageType = element === this.localList ? "local" : "session";
     for (let i = 0; i < storage.length; i++) {
       const key = storage.key(i);
       const value = storage.getItem(key);
@@ -817,7 +830,7 @@ class StorageManager {
       
       // ダブルクリックで編集機能を追加
       li.addEventListener('dblclick', (e) => {
-        this.editItem(key, storageType);
+        this.safely(() => this.editItem(key, storageType));
       });
       
       // ホバー時の視覚的フィードバック
@@ -1037,7 +1050,7 @@ class StorageManager {
   }
 
   saveEdit(originalKey, storageType) {
-    const newKey = document.getElementById('editKey').value.trim();
+    const newKey = document.getElementById('editKey').value;
     const newValue = document.getElementById('editValue').value;
     
     if (!newKey) {
@@ -1045,22 +1058,15 @@ class StorageManager {
       return;
     }
 
-    const storage = storageType === 'local' ? localStorage : sessionStorage;
-    
     try {
-      // キーが変更された場合は元のキーを削除
-      if (originalKey !== newKey) {
-        // 新しいキーが既に存在するかチェック
-        if (storage.getItem(newKey) !== null) {
-          if (!confirm(this.t("confirm.overwrite", { key: newKey }))) {
-            return;
-          }
-        }
-        storage.removeItem(originalKey);
+      const storage = storageType === 'local' ? localStorage : sessionStorage;
+      if (originalKey !== newKey && storage.getItem(newKey) !== null) {
+        if (!confirm(this.t("confirm.overwrite", { key: newKey }))) return;
       }
-      
-      // 新しい値を保存
+
+      // 容量不足などで保存できない場合も、元の記録と編集中の値を残す。
       storage.setItem(newKey, newValue);
+      if (originalKey !== newKey) storage.removeItem(originalKey);
       
       // 成功通知
       let message;
@@ -1076,7 +1082,6 @@ class StorageManager {
       
     } catch (error) {
       alert(this.t("alert.saveFailed", { message: error.message }));
-      console.error('Save edit error:', error);
     }
   }
 
@@ -1147,9 +1152,8 @@ class StorageManager {
   }
 
   executeDeleteFromModal(key, storageType) {
-    const storage = storageType === 'local' ? localStorage : sessionStorage;
-    
     try {
+      const storage = storageType === 'local' ? localStorage : sessionStorage;
       storage.removeItem(key);
       this.displayNotification(this.t("notify.deleted", { key }));
       
@@ -1229,14 +1233,10 @@ class StorageManager {
   }
 
   updateCapacityStats() {
-    const localStats = this.calculateStorageStats(localStorage);
-    const sessionStats = this.calculateStorageStats(sessionStorage);
-    
-    // localStorage統計更新
-    this.updateStatDisplay('local', localStats);
-    
-    // sessionStorage統計更新
-    this.updateStatDisplay('session', sessionStats);
+    for (const type of ["local", "session"]) {
+      const storage = this.readableStorage(type);
+      if (storage) this.safely(() => this.updateStatDisplay(type, this.calculateStorageStats(storage)));
+    }
   }
 
   calculateStorageStats(storage) {
@@ -1655,7 +1655,7 @@ class StorageManager {
 
   demonstrateQuota() {
     try {
-      const testKey = "quota_test";
+      const testKey = this.unusedKey(localStorage, "quota_test");
       let maxSuccessfulSize = 0;
       let lastTestedSize = 0;
       
