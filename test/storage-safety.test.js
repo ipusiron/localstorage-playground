@@ -7,6 +7,72 @@ const root = path.join(__dirname, "..");
 const read = (name) => fs.readFileSync(path.join(root, name), "utf8");
 const storage = read("modules/storage.js");
 
+function makeArea(initial = {}) {
+  const values = new Map(Object.entries(initial));
+  return {
+    get length() { return values.size; },
+    key: index => [...values.keys()][index],
+    getItem: key => values.get(key) ?? null,
+    setItem: (key, value) => values.set(key, value),
+    removeItem: key => values.delete(key)
+  };
+}
+
+function makeManager(local, session, fields = {}) {
+  const win = {};
+  const document = { getElementById: id => ({ value: fields[id] }) };
+  const notices = [];
+  const run = new Function("window", "document", "localStorage", "sessionStorage", "alert", "confirm", storage);
+  run(win, document, local, session, text => notices.push(text), () => true);
+  const manager = Object.create(win.StorageManager.prototype);
+  manager.t = key => key;
+  manager.displayNotification = text => notices.push(text);
+  manager.closeEditModal = () => { manager.closed = true; };
+  manager.refreshDisplay = () => {};
+  return { manager, notices };
+}
+
+test("名前の変更に失敗しても元のキーと変更先のデータを失わず、再試行できる", () => {
+  const local = makeArea({ old: "first", next: "previous" });
+  const { manager, notices } = makeManager(local, null, { editKey: "next", editValue: "edited" });
+  const save = local.setItem;
+  local.setItem = () => { throw new DOMException("full", "QuotaExceededError"); };
+  manager.saveEdit("old", "local");
+  assert.equal(local.getItem("old"), "first");
+  assert.equal(local.getItem("next"), "previous");
+  assert.ok(!manager.closed);
+  assert.deepEqual(notices, ["alert.saveFailed"]);
+  local.setItem = save;
+  manager.saveEdit("old", "local");
+  assert.equal(local.getItem("old"), null);
+  assert.equal(local.getItem("next"), "edited");
+  assert.ok(manager.closed);
+});
+
+test("編集だけで空白を含むキー名を変更しない", () => {
+  const session = makeArea({ " key ": "original", key: "other" });
+  const { manager } = makeManager(null, session, { editKey: " key ", editValue: "edited" });
+  manager.saveEdit(" key ", "session");
+  assert.equal(session.getItem(" key "), "edited");
+  assert.equal(session.getItem("key"), "other");
+});
+
+test("一方のStorageが使えないときも他方は読め、書き込み確認で既存の値を消さない", () => {
+  const blocked = { get length() { throw new DOMException("blocked", "SecurityError"); } };
+  const session = makeArea({ __playground_probe__: "keep", __playground_probe__1: "", quota_test: "keep" });
+  const { manager } = makeManager(blocked, session);
+  const state = manager.probeStorage();
+  assert.deepEqual(state.local, { readable: false, writable: false });
+  assert.deepEqual(state.session, { readable: true, writable: true });
+  assert.ok(manager.storageUsable);
+  assert.equal(manager.getStorageState("local"), "");
+  assert.equal(session.length, 3);
+  assert.equal(session.getItem("__playground_probe__"), "keep");
+  assert.equal(session.getItem("__playground_probe__1"), "");
+  assert.notEqual(manager.unusedKey(session, "quota_test"), "quota_test");
+  assert.equal(makeManager(blocked, blocked).manager.storageUsable, false);
+});
+
 // コードだけを検査する（説明のコメントに語が出てくるため）
 const NL = String.fromCharCode(10);
 const stripComments = (source) =>
